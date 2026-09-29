@@ -32,9 +32,45 @@ DEFAULT_ORDER = [
     "G10_oos",
     "G11_bootstrap",
 ]
+DEFAULT_GATE_ORDER = DEFAULT_ORDER
 DEFAULT_NON_BLOCKING = ["G4_is_ic", "G11_bootstrap"]
 MINED_SKIPPED = {"G2_lookahead", "G3_complexity"}
 PLACEBO_SEED = 12345
+
+# hard dependency constraints: gate -> gates that must run before it
+_MUST_PRECEDE = {
+    "G1_data": set(),
+    "G2_lookahead": {"G1_data"},
+    "G3_complexity": {"G1_data"},
+    "G4_is_ic": {"G1_data", "G2_lookahead"},
+    "G5_placebo": {"G4_is_ic"},
+    "G6_decay_tradability": {"G4_is_ic"},
+    "G7_neutralization": {"G4_is_ic"},
+    "G8_after_cost": {"G4_is_ic"},
+    "G9_robustness": {"G4_is_ic"},
+    "G10_oos": {"G4_is_ic"},
+    "G11_bootstrap": {"G4_is_ic"},
+}
+
+
+def resolve_gate_order(cfg):
+    """Validate and return the gate execution order from config.
+
+    Raises ValueError on missing/unknown gates or dependency violations.
+    """
+    order = [str(x) for x in (cfg.get("gate_order") or DEFAULT_ORDER)]
+    if sorted(order) != sorted(DEFAULT_ORDER) or len(set(order)) != len(order):
+        missing = sorted(set(DEFAULT_ORDER) - set(order))
+        extra = sorted(set(order) - set(DEFAULT_ORDER))
+        raise ValueError(
+            f"gate_order must contain exactly G1-G11 once each "
+            f"(missing={missing}, unknown={extra})")
+    pos = {name: i for i, name in enumerate(order)}
+    for gate, deps in _MUST_PRECEDE.items():
+        for dep in deps:
+            if pos[dep] > pos[gate]:
+                raise ValueError(f"gate_order invalid: {dep} must run before {gate}")
+    return order
 
 
 def _num(v):
@@ -379,7 +415,7 @@ def run_gates(tree, fields, cfg, seed=0, origin="manual", search_breadth=1, null
         "search_breadth": search_breadth, "null_cache_dir": null_cache_dir,
     }
 
-    order = list(cfg.get("gate_order") or DEFAULT_ORDER)
+    order = resolve_gate_order(cfg)
     non_blocking = set(cfg.get("non_blocking_gates", DEFAULT_NON_BLOCKING))
     short_circuit = bool(cfg.get("short_circuit", False))
     insufficient = int(warm.sum()) < 100

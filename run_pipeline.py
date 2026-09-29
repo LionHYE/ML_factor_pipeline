@@ -20,13 +20,15 @@ import yaml
 import data as dataio
 import expression as ex
 import gates
+import registry
 
 
 def config_hash(cfg):
-    """Return first 12 hex of sha256(json without 'note', sort_keys=True)."""
-    cfg_copy = {k: v for k, v in cfg.items() if k != "note"}
-    cfg_str = json.dumps(cfg_copy, sort_keys=True, default=str)
-    return hashlib.sha256(cfg_str.encode()).hexdigest()[:12]
+    """12-hex fingerprint of the frozen validation rules (see registry.config_fingerprint).
+
+    Miner search parameters and the free-text note are deliberately excluded.
+    """
+    return registry.config_fingerprint(cfg)
 
 
 def verify(tree, fields, cfg, seed=0, origin="manual", search_breadth=1,
@@ -106,6 +108,9 @@ def verify(tree, fields, cfg, seed=0, origin="manual", search_breadth=1,
         "skipped": [],
         "non_blocking": [],
     }
+    note = str(cfg.get("note") or "").strip()
+    if note:
+        record["config_note"] = note
 
     for r in rep["results"]:
         gate_name = r["gate"]
@@ -296,6 +301,9 @@ def main():
     with open(args.config, encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     cfg["timeframe"] = args.timeframe
+
+    # Validate gate order up front; a bad config must fail before any work.
+    gates.resolve_gate_order(cfg)
 
     if args.synthetic:
         from synthetic import make_synthetic

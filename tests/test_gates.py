@@ -242,6 +242,53 @@ def test_config_hash():
     assert rp.config_hash(c3) != h
 
 
+def test_config_hash_ignores_miner_params_but_tracks_new_rules():
+    c = cfg()
+    h = rp.config_hash(c)
+    c2 = copy.deepcopy(c)
+    c2["miner"]["population"] = 5
+    assert rp.config_hash(c2) == h
+    for key, value in (("holdout_fraction", 0.2), ("timeframe", "4h"), ("non_blocking_gates", []),
+                       ("universe", {"min_history_bars": 1}), ("extra_fields", [])):
+        c3 = copy.deepcopy(c)
+        c3[key] = value
+        assert rp.config_hash(c3) != h, key
+
+
+@pytest.mark.parametrize("order,message", [
+    (["G2_lookahead", "G1_data"] + ROOT_CFG["gate_order"][2:], "G1_data must run before"),
+    (["G1_data", "G3_complexity", "G4_is_ic", "G2_lookahead"] + ROOT_CFG["gate_order"][4:], "G2_lookahead must run before G4_is_ic"),
+    (["G1_data", "G2_lookahead", "G3_complexity", "G5_placebo", "G4_is_ic"] + ROOT_CFG["gate_order"][5:], "G4_is_ic must run before G5_placebo"),
+    (ROOT_CFG["gate_order"][:-1], "exactly G1-G11"),
+    (ROOT_CFG["gate_order"][:-1] + ["G1_data"], "exactly G1-G11"),
+])
+def test_invalid_gate_order_rejected(good, order, message):
+    c = cfg()
+    c["gate_order"] = order
+    with pytest.raises(ValueError, match=message):
+        gates.run_gates(ex.parse(EFFECT_EXPR), good, c)
+
+
+def test_harvest_ignores_non_blocking_and_groups_by_hash(tmp_path, capsys, monkeypatch):
+    import harvest
+    reg = tmp_path / "registry.jsonl"
+    rows = [
+        {"time": "t1", "expr": "rank(a)", "signal_key": "a", "config_hash": "h1", "verdict": False,
+         "gates": {"G4_is_ic": False, "G8_after_cost": False}, "non_blocking": ["G4_is_ic"], "skipped": []},
+        {"time": "t2", "expr": "rank(b)", "signal_key": "b", "config_hash": "h1", "verdict": True,
+         "gates": {"G4_is_ic": False}, "non_blocking": ["G4_is_ic"], "skipped": ["G2_lookahead"]},
+        {"time": "t3", "expr": "rank(c)", "config_hash": "h2", "verdict": False, "gates": {"G5_placebo": False}},
+    ]
+    reg.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["harvest.py", "--registry", str(reg)])
+    harvest.main()
+    out = capsys.readouterr().out
+    assert "config groups: 2" in out
+    h1 = out.split("config_hash: h1", 1)[1].split("config_hash: h2", 1)[0]
+    assert "G8_after_cost" in h1 and "G4_is_ic" not in h1
+    assert "rank(b)" in h1
+
+
 def _parse_block(text):
     out = {"gates": {}, "skipped": [], "info": []}
     for line in text.splitlines():
