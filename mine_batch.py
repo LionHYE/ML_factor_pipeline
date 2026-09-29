@@ -88,9 +88,20 @@ def main():
                "--data-dir", args.data_dir,
                "--config", args.config,
                "--top-k", str(args.top_k),
-               "--seed", str(seed)]
+               "--seed", str(seed),
+               "--runs-dir", "runs"]
         if not refresh:
             cmd.append("--no-refresh")
+
+        # Load config and print hash
+        import yaml
+        import run_pipeline as rp
+        with open(args.config, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+        cfg["timeframe"] = args.timeframe  # miner.py hashes the same config after setting this
+        h = rp.config_hash(cfg)
+
+        print(f"[batch] config hash={h}", flush=True)
         print(f"[batch] ===== run seed={seed} start "
               f"(budget left {(deadline - time.time()) / 3600:.1f}h) =====", flush=True)
         t0 = time.time()

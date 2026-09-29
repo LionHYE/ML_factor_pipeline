@@ -28,7 +28,12 @@ def make_synthetic(n_symbols=30, n_days=750, effect=0.0, lookback=5, seed=0):
     high = pd.DataFrame(np.fmax(open_.values, close.values) * np.exp(wick), index=idx, columns=cols)
     low = pd.DataFrame(np.fmin(open_.values, close.values) * np.exp(-wick), index=idx, columns=cols)
     volume = pd.DataFrame(np.exp(rng.normal(10, 1, (n_days, n_symbols))), index=idx, columns=cols)
-    fields = {"open": open_, "high": high, "low": low, "close": close, "volume": volume}
-    fields["returns"] = close.pct_change()
-    fields["dollar_volume"] = volume * close
-    return fields
+
+    # Build raw OHLCV
+    raw = {"open": open_, "high": high, "low": low, "close": close, "volume": volume}
+
+    # Import data module lazily to avoid circular imports
+    from data import derive_fields
+
+    # Derive fields and return
+    return derive_fields(raw, "1d", None)

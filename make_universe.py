@@ -33,14 +33,24 @@ def _get(url):
     return data["result"]
 
 
-def fetch_linear_usdt_instruments():
+def fetch_linear_usdt_instruments(include_delisted=False):
     """All linear USDT perps with status, keyed by symbol."""
     out, cursor = {}, ""
     while True:
         url = f"{API}/instruments-info?category=linear&limit=1000"
+        if include_delisted:
+            url += "&status=Trading,Closed,Delivering"
         if cursor:
             url += f"&cursor={cursor}"
-        res = _get(url)
+        try:
+            res = _get(url)
+        except Exception as e:
+            if include_delisted:
+                print(f"[warn] status query param may not be supported: {e}")
+                # Fall back to unfiltered
+                include_delisted = False
+                continue
+            raise
         for it in res["list"]:
             if it.get("quoteCoin") == "USDT" and it.get("contractType") == "LinearPerpetual":
                 out[it["symbol"]] = it
@@ -73,13 +83,15 @@ def main():
                     help="min 24h turnover in USDT (default 1e6)")
     ap.add_argument("--top", type=int, default=0, help="keep only top N by turnover (0 = all)")
     ap.add_argument("--out", default="", help="output file (default symbols_<sector>.txt)")
+    ap.add_argument("--include-delisted", action="store_true",
+                    help="also include Closed/Delivering instruments (reduced survivorship bias)")
     args = ap.parse_args()
 
-    coins = [ln.strip().upper() for ln in open(args.sector)
+    coins = [ln.strip().upper() for ln in open(args.sector, encoding="utf-8")
              if ln.strip() and not ln.startswith("#")]
     print(f"[universe] {len(coins)} coins in {args.sector}")
 
-    instruments = fetch_linear_usdt_instruments()
+    instruments = fetch_linear_usdt_instruments(include_delisted=args.include_delisted)
     turnover = fetch_turnover()
 
     rows, missing, halted, illiquid = [], [], [], []
@@ -88,14 +100,23 @@ def main():
         if sym is None:
             missing.append(c)
             continue
-        if instruments[sym].get("status") != "Trading":
+
+        status = instruments[sym].get("status", "Unknown")
+
+        # If include_delisted, accept all statuses; else only accept Trading
+        if not args.include_delisted and status != "Trading":
             halted.append(sym)
             continue
-        tv = turnover.get(sym, 0.0)
-        if tv < args.min_turnover:
-            illiquid.append(f"{sym}({tv/1e6:.1f}M)")
-            continue
-        rows.append((sym, tv))
+
+        # For delisted instruments, skip turnover check (they may have no recent turnover)
+        if status != "Trading":
+            rows.append((sym, turnover.get(sym, 0.0)))
+        else:
+            tv = turnover.get(sym, 0.0)
+            if tv < args.min_turnover:
+                illiquid.append(f"{sym}({tv/1e6:.1f}M)")
+                continue
+            rows.append((sym, tv))
 
     rows.sort(key=lambda r: -r[1])
     if args.top:
@@ -109,13 +130,18 @@ def main():
 
     print(f"[universe] kept {len(rows)} -> {out_path}")
     for sym, tv in rows:
-        print(f"  {sym:<16} 24h turnover {tv/1e6:>10.1f}M")
+        status = instruments[sym].get("status", "Unknown")
+        status_marker = f" [{status}]" if status != "Trading" else ""
+        print(f"  {sym:<16} 24h turnover {tv/1e6:>10.1f}M{status_marker}")
     if missing:
         print(f"[warn] no Bybit USDT perp found: {', '.join(missing)}")
-    if halted:
+    if halted and not args.include_delisted:
         print(f"[warn] not in Trading status: {', '.join(halted)}")
     if illiquid:
         print(f"[warn] below turnover floor: {', '.join(illiquid)}")
+    if args.include_delisted:
+        print(f"[warn] --include-delisted enabled: Bybit may not return klines for fully "
+              f"delisted contracts, so survivorship bias is reduced, not eliminated.")
     if len(rows) < 25:
         print(f"[warn] only {len(rows)} symbols (<25): cross-sectional IC will be noisy. "
               f"Add coins or lower --min-turnover.")

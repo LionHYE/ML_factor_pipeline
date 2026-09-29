@@ -72,11 +72,30 @@ def ts_min(x, w):
 def ts_max(x, w):
     return x.rolling(int(w), min_periods=int(w)).max()
 
+def _windows(x, w):
+    """(values, windows[n-w+1, k, w], window-has-nonfinite mask)."""
+    vals = x.to_numpy(dtype=float)
+    win = np.lib.stride_tricks.sliding_window_view(vals, w, axis=0)
+    bad = ~np.isfinite(win).all(axis=-1)
+    return vals, win, bad
+
+
+def _from_windows(x, w, body, bad):
+    out = np.full(x.shape, np.nan)
+    if len(body):
+        out[w - 1:] = np.where(bad, np.nan, body)
+    return pd.DataFrame(out, index=x.index, columns=x.columns)
+
+
 def ts_rank(x, w):
+    """Fraction of the previous w-1 values strictly below the current one."""
     w = int(w)
-    def _r(a):
-        return (a[:-1] < a[-1]).mean()
-    return x.rolling(w, min_periods=w).apply(_r, raw=True)
+    if len(x) < w:
+        return pd.DataFrame(np.nan, index=x.index, columns=x.columns)
+    _, win, bad = _windows(x, w)
+    with np.errstate(invalid="ignore"):
+        body = (win[..., :-1] < win[..., -1:]).mean(axis=-1)
+    return _from_windows(x, w, body, bad)
 
 def ts_zscore(x, w):
     w = int(w)
@@ -89,18 +108,53 @@ def ts_av_diff(x, w):
     return x - x.rolling(w, min_periods=w).mean()
 
 def ts_decay_linear(x, w):
+    """Linearly weighted mean over w bars (newest weight w)."""
     w = int(w)
+    if len(x) < w:
+        return pd.DataFrame(np.nan, index=x.index, columns=x.columns)
     wts = np.arange(1, w + 1, dtype=float)
-    wsum = wts.sum()
-    def _d(a):
-        return (a * wts).sum() / wsum
-    return x.rolling(w, min_periods=w).apply(_d, raw=True)
+    _, win, bad = _windows(x, w)
+    body = np.where(bad[..., None], 0.0, win) @ wts / wts.sum()
+    return _from_windows(x, w, body, bad)
 
 BINARY = ["add", "subtract", "multiply", "divide"]
 UNARY = ["reverse", "sign", "s_log_1p", "rank", "zscore"]
 TS = ["ts_delay", "ts_delta", "ts_mean", "ts_std_dev", "ts_sum", "ts_min",
       "ts_max", "ts_rank", "ts_zscore", "ts_av_diff", "ts_decay_linear"]
-TERMINALS = ["open", "high", "low", "close", "volume", "returns", "dollar_volume"]
+
+# Dimensionless terminals for GP generation
+TERMINALS = ["returns", "log_ret", "body", "hl_range", "upper_wick",
+             "lower_wick", "close_pos", "rel_dvol", "log_dvol", "funding", "oi_chg"]
+
+# Raw OHLCV terminals (only in manually parsed expressions, never generated)
+RAW_TERMINALS = ["open", "high", "low", "close", "volume", "dollar_volume"]
+
+# Unit strings for all terminals
+UNITS = {
+    "returns": "ret",
+    "log_ret": "ret",
+    "body": "ret",
+    "hl_range": "ret",
+    "upper_wick": "ret",
+    "lower_wick": "ret",
+    "funding": "funding",
+    "oi_chg": "oi",
+    "close_pos": "score",
+    "rel_dvol": "ratio",
+    "log_dvol": "logsize",
+    "open": "price",
+    "high": "price",
+    "low": "price",
+    "close": "price",
+    "volume": "volume",
+    "dollar_volume": "dollar",
+}
+
+# Terminals that are guaranteed non-negative
+NONNEG_TERMINALS = {"hl_range", "upper_wick", "lower_wick", "close_pos",
+                    "rel_dvol", "log_dvol", "open", "high", "low", "close",
+                    "volume", "dollar_volume"}
+
 WINDOWS = [3, 5, 10, 20, 60]
 
 OPS = {name: obj for name, obj in list(globals().items())

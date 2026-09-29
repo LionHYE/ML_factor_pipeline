@@ -16,8 +16,8 @@ def _rank(a):
     return ranks
 
 
-def ic_series(factor, fwd, min_names=10):
-    """Per-date cross-sectional Spearman IC."""
+def _ic_series_loop(factor, fwd, min_names=10):
+    """Per-date cross-sectional Spearman IC (reference implementation)."""
     idx = factor.index
     f = factor.values
     r = fwd.reindex(index=idx, columns=factor.columns).values
@@ -35,6 +35,32 @@ def ic_series(factor, fwd, min_names=10):
         if d > 0:
             out[i] = float((ar * br).sum() / d)
     return pd.Series(out, index=idx)
+
+
+def ic_series(factor, fwd, min_names=10):
+    """Per-date cross-sectional Spearman IC (average ties), vectorized over dates."""
+    idx = factor.index
+    f = factor.to_numpy(dtype=float)
+    r = fwd.reindex(index=idx, columns=factor.columns).to_numpy(dtype=float)
+    m = np.isfinite(f) & np.isfinite(r)
+    fr = pd.DataFrame(np.where(m, f, np.nan)).rank(axis=1).to_numpy()
+    rr = pd.DataFrame(np.where(m, r, np.nan)).rank(axis=1).to_numpy()
+    cnt = m.sum(axis=1)
+    safe = np.maximum(cnt, 1)[:, None]
+    dx = np.where(m, fr - np.nansum(fr, axis=1, keepdims=True) / safe, 0.0)
+    dy = np.where(m, rr - np.nansum(rr, axis=1, keepdims=True) / safe, 0.0)
+    num = (dx * dy).sum(axis=1)
+    den = np.sqrt((dx * dx).sum(axis=1) * (dy * dy).sum(axis=1))
+    ok = (cnt >= min_names) & (den > 0)
+    out = np.full(len(idx), np.nan)
+    out[ok] = num[ok] / den[ok]
+    return pd.Series(out, index=idx)
+
+
+def rank_autocorr(factor, min_names=10):
+    """Autocorrelation of factor ranks = nanmean of ic_series(factor, factor.shift(1))."""
+    ic = ic_series(factor, factor.shift(1), min_names)
+    return float(ic.mean())
 
 
 def ic_stats(ic):

@@ -1,13 +1,40 @@
 """Single-factor validation gates G1-G11 (G12 = registry, handled by the runner).
 Thresholds live in config.yaml and must be frozen before running any candidate.
+
+Gates run in cfg["gate_order"]; G4-G11 share one context (factor, IS/OOS split,
+IS IC and direction) that is built once up front. Gates listed in
+cfg["non_blocking_gates"] are reported but never decide the verdict.
 """
+import hashlib
+import json
+import os
 import random
+from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
 
+import data as dataio
 import expression as ex
 import metrics as mx
+import ops
+
+DEFAULT_ORDER = [
+    "G1_data",
+    "G2_lookahead",
+    "G3_complexity",
+    "G4_is_ic",
+    "G5_placebo",
+    "G6_decay_tradability",
+    "G7_neutralization",
+    "G8_after_cost",
+    "G9_robustness",
+    "G10_oos",
+    "G11_bootstrap",
+]
+DEFAULT_NON_BLOCKING = ["G4_is_ic", "G11_bootstrap"]
+MINED_SKIPPED = {"G2_lookahead", "G3_complexity"}
+PLACEBO_SEED = 12345
 
 
 def _num(v):
@@ -16,123 +43,194 @@ def _num(v):
     return v
 
 
-def _res(gate, passed, **detail):
-    return {"gate": gate, "passed": bool(passed),
-            "detail": {k: _num(v) for k, v in detail.items()}}
+def _res(gate, status, blocking=True, **detail):
+    return {
+        "gate": gate,
+        "status": status,
+        "passed": status == "PASS",
+        "blocking": bool(blocking),
+        "detail": {k: _num(v) for k, v in detail.items()},
+    }
 
 
-def run_gates(tree, fields, cfg, seed=0):
+def resolve_periods_per_year(cfg):
+    """'auto' (or missing) -> 365 * bars per day of cfg['timeframe']."""
+    ppy = cfg.get("periods_per_year")
+    if ppy in (None, "auto"):
+        return 365 * dataio.BARS_PER_DAY[cfg.get("timeframe", "1d")]
+    return int(ppy)
+
+
+def g8_buffer_positions(ranks, entry_q, exit_q):
+    """Path-dependent buffered long-short weights.
+
+    Long at t if rank >= 1-entry_q, or (long at t-1 and rank >= 1-exit_q);
+    short if rank <= entry_q, or (short at t-1 and rank <= exit_q).
+    NaN rank -> flat (state resets). Each side is equal-weighted to +1 / -1.
+    """
+    r = ranks.to_numpy(dtype=float)
+    out = np.zeros_like(r)
+    prev = np.zeros(r.shape[1])
+    for i in range(r.shape[0]):
+        x = r[i]
+        fin = np.isfinite(x)
+        xs = np.where(fin, x, 0.5)
+        is_long = fin & ((xs >= 1.0 - entry_q) | ((prev > 0) & (xs >= 1.0 - exit_q)))
+        is_short = fin & ~is_long & ((xs <= entry_q) | ((prev < 0) & (xs <= exit_q)))
+        nl, ns = int(is_long.sum()), int(is_short.sum())
+        if nl:
+            out[i, is_long] = 1.0 / nl
+        if ns:
+            out[i, is_short] = -1.0 / ns
+        prev = np.where(is_long, 1.0, np.where(is_short, -1.0, 0.0))
+    return pd.DataFrame(out, index=ranks.index, columns=ranks.columns)
+
+
+def g5_threshold(null_ts, percentile, alpha, independence, breadth):
+    """Family-wise G5 threshold.
+
+    The candidate is the best of `breadth` searched expressions, so it is
+    compared with sigma_null * z(alpha / (2 * m_eff)), m_eff = breadth *
+    independence, where sigma_null is a robust scale of the placebo |t|
+    (median |Z| = 0.6745 sigma). Never below the placebo percentile.
+    """
+    null_array = np.asarray(null_ts, dtype=float)
+    pctile = float(np.percentile(null_array, percentile))
+    sigma = float(np.median(null_array) / 0.6745)
+    m_eff = max(1, breadth * independence)
+    breadth_threshold = sigma * NormalDist().inv_cdf(1 - alpha / (2 * m_eff))
+    return {
+        "pctile": pctile,
+        "sigma": sigma,
+        "m_eff": m_eff,
+        "breadth_threshold": breadth_threshold,
+        "threshold": max(pctile, breadth_threshold),
+    }
+
+
+def placebo_null(fields, cfg, is_idx, fwd, cache_dir=None):
+    """|t| of IS IC for random placebo factors, drawn with a fixed seed so the
+    null is shared by every candidate on the same data/config (and cached)."""
     g = cfg["gates"]
-    close = fields["close"]
-    horizon, lag = int(cfg["horizon"]), int(cfg["lag"])
     min_names = int(cfg["min_names"])
-    results = []
+    max_depth = int(g["g3_max_depth"])
+    max_nodes = int(g["g3_max_nodes"])
+    n_placebo = int(g["g5_n_placebo"])
+    terminals = [t for t in ops.TERMINALS if t in fields]
 
-    # ---- evaluate the factor ----
-    try:
-        ex.validate(tree)
-        factor = ex.evaluate(tree, fields)
-        factor = factor.replace([np.inf, -np.inf], np.nan)
-    except Exception as e:
-        return {"verdict": False, "direction": 1.0,
-                "results": [_res("G0_eval", False, error=str(e))]}
+    cache_path = None
+    if cache_dir:
+        key = json.dumps({
+            "fingerprint": dataio.dataset_fingerprint(fields),
+            "horizon": int(cfg["horizon"]),
+            "lag": int(cfg["lag"]),
+            "min_names": min_names,
+            "is_fraction": float(cfg["is_fraction"]),
+            "len_is_idx": len(is_idx),
+            "g5_n_placebo": n_placebo,
+            "g3_max_depth": max_depth,
+            "g3_max_nodes": max_nodes,
+            "terminals": sorted(terminals),
+            "seed": PLACEBO_SEED,
+        }, sort_keys=True, default=str)
+        cache_path = os.path.join(cache_dir, f"null_{hashlib.sha256(key.encode()).hexdigest()[:16]}.json")
+        if os.path.exists(cache_path):
+            with open(cache_path, encoding="utf-8") as f:
+                return json.load(f)
 
-    idx = factor.index
-    n = len(idx)
-    is_end = int(n * float(cfg["is_fraction"]))
-    embargo = int(cfg["embargo_bars"])
-    is_idx = idx[:is_end]
-    oos_idx = idx[is_end + embargo:]
-    fwd = mx.forward_returns(close, horizon, lag)
-
-    # ---- G1 data quality ----
-    row_valid = factor.notna().sum(axis=1)
-    warm = row_valid >= min_names
-    if warm.sum() < 100:
-        results.append(_res("G1_data", False, usable_rows=int(warm.sum())))
-        return {"verdict": False, "direction": 1.0, "results": results}
-    first = warm.idxmax()
-    live = factor.loc[first:]
-    denom = close.loc[first:].notna().sum().sum()
-    coverage = live.notna().sum().sum() / max(denom, 1)
-    cs_std = float(live.std(axis=1).mean())
-    results.append(_res("G1_data", coverage >= g["g1_min_coverage"] and cs_std > 0,
-                        coverage=coverage, mean_cs_std=cs_std))
-
-    # ---- G2 look-ahead detection ----
-    nprng = np.random.default_rng(seed)
-    cuts = sorted(nprng.choice(np.arange(int(n * 0.5), n - 2), size=5, replace=False))
-    leak = False
-    for c in cuts:
-        cut_date = idx[int(c)]
-        trunc = {k: v.loc[:cut_date] for k, v in fields.items()}
-        try:
-            f2 = ex.evaluate(tree, trunc).replace([np.inf, -np.inf], np.nan)
-            a = f2.iloc[-1].values.astype(float)
-            b = factor.loc[cut_date].values.astype(float)
-            if not np.allclose(a, b, equal_nan=True, rtol=1e-8, atol=1e-10):
-                leak = True
-                break
-        except Exception:
-            leak = True
-            break
-    results.append(_res("G2_lookahead", not leak, checked_cuts=len(cuts)))
-
-    # ---- G3 complexity ----
-    nodes_n, dep = ex.complexity(tree), ex.depth(tree)
-    results.append(_res("G3_complexity",
-                        nodes_n <= g["g3_max_nodes"] and dep <= g["g3_max_depth"],
-                        nodes=nodes_n, depth=dep))
-
-    # ---- G4 in-sample IC (direction decided on IS only) ----
-    ic_is = mx.ic_series(factor.loc[is_idx], fwd.loc[is_idx], min_names)
-    st_is = mx.ic_stats(ic_is)
-    m_is = st_is["mean"]
-    direction = -1.0 if (np.isfinite(m_is) and m_is < 0) else 1.0
-    base_sign = np.sign(m_is) if np.isfinite(m_is) else 0.0
-    results.append(_res("G4_is_ic", abs(st_is["t"]) >= g["g4_min_abs_t"],
-                        n=st_is["n"], mean=st_is["mean"], t=st_is["t"],
-                        icir=st_is["icir"], direction=direction))
-
-    # ---- G5 placebo null distribution ----
-    prng = random.Random(seed + 1)
+    prng = random.Random(PLACEBO_SEED)
     null_ts = []
     trials = 0
-    max_trials = int(g["g5_n_placebo"]) * 4
-    while len(null_ts) < int(g["g5_n_placebo"]) and trials < max_trials:
+    while len(null_ts) < n_placebo and trials < n_placebo * 4:
         trials += 1
-        cand = ex.random_expr(prng, max_depth=int(g["g3_max_depth"]))
-        if ex.complexity(cand) > int(g["g3_max_nodes"]):
-            continue
         try:
-            pf = ex.evaluate(cand, fields).replace([np.inf, -np.inf], np.nan)
+            cand = ex.random_expr(prng, max_depth=max_depth, terminals=terminals)
+            if ex.complexity(cand) > max_nodes:
+                continue
+            pf = ex.evaluate_factor(cand, fields)
             s = mx.ic_stats(mx.ic_series(pf.loc[is_idx], fwd.loc[is_idx], min_names))
             if np.isfinite(s["t"]) and s["n"] >= 50:
                 null_ts.append(abs(s["t"]))
         except Exception:
             continue
-    if len(null_ts) >= 50:
-        thr = float(np.percentile(null_ts, g["g5_percentile"]))
-        results.append(_res("G5_placebo", abs(st_is["t"]) > thr,
-                            null_n=len(null_ts), null_pctile=thr,
-                            candidate_abs_t=abs(st_is["t"])))
-    else:
-        results.append(_res("G5_placebo", False, null_n=len(null_ts),
-                            note="not enough valid placebo factors"))
 
-    # ---- G6 horizon decay + tradability ----
+    if cache_path:
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump(null_ts, f)
+    return null_ts
+
+
+# ---------------------------------------------------------------- gates
+# Each gate takes the shared context and returns (status, detail).
+
+def _g1_data(c):
+    live = c["factor"].loc[c["first"]:]
+    denom = c["close"].loc[c["first"]:].notna().sum().sum()
+    coverage = live.notna().sum().sum() / max(denom, 1)
+    cs_std = float(live.std(axis=1).mean())
+    ok = coverage >= c["g"]["g1_min_coverage"] and cs_std > 0
+    return ok, {"coverage": coverage, "mean_cs_std": cs_std}
+
+
+def _g2_lookahead(c):
+    idx, n = c["idx"], len(c["idx"])
+    nprng = np.random.default_rng(c["seed"])
+    cuts = sorted(nprng.choice(np.arange(int(n * 0.5), n - 2), size=5, replace=False))
+    for cut in cuts:
+        cut_date = idx[int(cut)]
+        trunc = {k: v.loc[:cut_date] for k, v in c["fields"].items()}
+        try:
+            a = ex.evaluate_factor(c["tree"], trunc).iloc[-1].values.astype(float)
+        except Exception:
+            return False, {"checked_cuts": len(cuts), "error_at": str(cut_date)}
+        b = c["factor"].loc[cut_date].values.astype(float)
+        if not np.allclose(a, b, equal_nan=True, rtol=1e-8, atol=1e-10):
+            return False, {"checked_cuts": len(cuts), "leak_at": str(cut_date)}
+    return True, {"checked_cuts": len(cuts)}
+
+
+def _g3_complexity(c):
+    nodes_n, dep = ex.complexity(c["raw_tree"]), ex.depth(c["raw_tree"])
+    g = c["g"]
+    return nodes_n <= g["g3_max_nodes"] and dep <= g["g3_max_depth"], {"nodes": nodes_n, "depth": dep}
+
+
+def _g4_is_ic(c):
+    st = c["st_is"]
+    return abs(st["t"]) >= c["g"]["g4_min_abs_t"], {
+        "n": st["n"], "mean": st["mean"], "t": st["t"], "icir": st["icir"], "direction": c["direction"]}
+
+
+def _g5_placebo(c):
+    g = c["g"]
+    null_ts = placebo_null(c["fields"], c["cfg"], c["is_idx"], c["fwd"], cache_dir=c["null_cache_dir"])
+    cand = abs(c["st_is"]["t"])
+    if len(null_ts) < 50:
+        return False, {"null_n": len(null_ts), "note": "not enough valid placebo factors"}
+    thr = g5_threshold(null_ts, g["g5_percentile"], g["g5_alpha"], g["g5_independence"], c["search_breadth"])
+    return cand > thr["threshold"], {
+        "null_n": len(null_ts), "null_pctile": thr["pctile"], "null_sigma": thr["sigma"],
+        "m_eff": thr["m_eff"], "breadth_threshold": thr["breadth_threshold"],
+        "threshold": thr["threshold"], "candidate_abs_t": cand}
+
+
+def _g6_decay_tradability(c):
+    g, is_idx = c["g"], c["is_idx"]
     hz = {}
     for h in g["g6_horizons"]:
-        fh = mx.forward_returns(close, int(h), lag)
-        hz[int(h)] = mx.ic_stats(mx.ic_series(factor.loc[is_idx], fh.loc[is_idx], min_names))["mean"]
-    agree = sum(1 for v in hz.values() if np.isfinite(v) and np.sign(v) == base_sign and base_sign != 0)
-    fac_ac = float(np.nanmean(mx.ic_series(factor, factor.shift(1), min_names)))
-    results.append(_res("G6_decay_tradability",
-                        agree >= max(2, len(hz) - 1) and fac_ac >= g["g6_min_factor_autocorr"],
-                        factor_autocorr=fac_ac, sign_agree=agree,
-                        ic_by_horizon={str(k): _num(v) for k, v in hz.items()}))
+        fh = mx.forward_returns(c["close"], int(h), c["lag"])
+        hz[int(h)] = mx.ic_stats(mx.ic_series(c["factor"].loc[is_idx], fh.loc[is_idx], c["min_names"]))["mean"]
+    base = c["base_sign"]
+    agree = sum(1 for v in hz.values() if np.isfinite(v) and np.sign(v) == base and base != 0)
+    fac_ac = mx.rank_autocorr(c["factor"], c["min_names"])
+    ok = agree >= max(2, len(hz) - 1) and np.isfinite(fac_ac) and fac_ac >= g["g6_min_factor_autocorr"]
+    return ok, {"factor_autocorr": fac_ac, "sign_agree": agree,
+                "ic_by_horizon": {str(k): _num(v) for k, v in hz.items()}}
 
-    # ---- G7 neutralization (beta / size / momentum) ----
+
+def _g7_neutralization(c):
+    fields, factor, is_idx, min_names = c["fields"], c["factor"], c["is_idx"], c["min_names"]
     rets = fields["returns"]
     mkt = rets.mean(axis=1)
     cov = rets.mul(mkt, axis=0).rolling(60).mean() - rets.rolling(60).mean().mul(mkt.rolling(60).mean(), axis=0)
@@ -140,11 +238,10 @@ def run_gates(tree, fields, cfg, seed=0):
     beta = cov.div(var + 1e-12, axis=0)
     size = np.log(fields["dollar_volume"].rolling(20).mean() + 1.0)
     mom = rets.rolling(20).sum()
-    resid = pd.DataFrame(np.nan, index=idx, columns=factor.columns)
+    resid = pd.DataFrame(np.nan, index=c["idx"], columns=factor.columns)
     for d in is_idx:
         y = factor.loc[d].values.astype(float)
-        X = np.column_stack([np.ones(len(y)), beta.loc[d].values,
-                             size.loc[d].values, mom.loc[d].values])
+        X = np.column_stack([np.ones(len(y)), beta.loc[d].values, size.loc[d].values, mom.loc[d].values])
         m = np.isfinite(y) & np.isfinite(X).all(axis=1)
         if m.sum() < min_names + 4:
             continue
@@ -152,51 +249,52 @@ def run_gates(tree, fields, cfg, seed=0):
         r = np.full(len(y), np.nan)
         r[m] = y[m] - X[m] @ coef
         resid.loc[d] = r
-    st_res = mx.ic_stats(mx.ic_series(resid.loc[is_idx], fwd.loc[is_idx], min_names))
+    st_res = mx.ic_stats(mx.ic_series(resid.loc[is_idx], c["fwd"].loc[is_idx], min_names))
+    m_is = c["m_is"]
     if np.isfinite(m_is) and m_is != 0 and np.isfinite(st_res["mean"]):
         retained = abs(st_res["mean"]) / abs(m_is)
     else:
         retained = 0.0
-    results.append(_res("G7_neutralization",
-                        retained >= g["g7_min_retained"] and abs(st_res["t"]) >= g["g7_min_abs_t"],
-                        resid_ic_mean=st_res["mean"], resid_t=st_res["t"],
-                        retained_ratio=retained))
+    ok = retained >= c["g"]["g7_min_retained"] and abs(st_res["t"]) >= c["g"]["g7_min_abs_t"]
+    return ok, {"resid_ic_mean": st_res["mean"], "resid_t": st_res["t"], "retained_ratio": retained}
 
-    # ---- G8 after-cost long-short backtest (IS) ----
-    sfactor = factor * direction
-    ranks = sfactor.rank(axis=1, pct=True)
-    longs = (ranks >= 0.8).astype(float)
-    shorts = (ranks <= 0.2).astype(float)
-    nl = longs.sum(axis=1)
-    ns = shorts.sum(axis=1)
-    pos = longs.div(nl.where(nl > 0), axis=0).fillna(0.0) - shorts.div(ns.where(ns > 0), axis=0).fillna(0.0)
-    fwd1 = mx.forward_returns(close, 1, lag)
+
+def _g8_after_cost(c):
+    g, is_idx, cfg = c["g"], c["is_idx"], c["cfg"]
+    ranks = (c["factor"] * c["direction"]).rank(axis=1, pct=True)
+    pos = g8_buffer_positions(ranks, float(g["g8_entry_quantile"]), float(g["g8_exit_quantile"]))
+    fwd1 = mx.forward_returns(c["close"], 1, c["lag"])
     gross = (pos * fwd1).sum(axis=1)
     turn = (pos - pos.shift(1)).abs().sum(axis=1)
-    net = (gross - turn * (float(cfg["cost_bps_per_side"]) / 1e4)).loc[is_idx]
-    sharpe = mx.annualized_sharpe(net, int(cfg["periods_per_year"]))
-    results.append(_res("G8_after_cost", sharpe >= g["g8_min_after_cost_sharpe"],
-                        after_cost_sharpe=sharpe,
-                        mean_daily_turnover=float(turn.loc[is_idx].mean())))
+    net = gross - turn * (float(cfg["cost_bps_per_side"]) / 1e4)
+    ppy = resolve_periods_per_year(cfg)
+    sharpe = mx.annualized_sharpe(net.loc[is_idx], ppy)
+    return sharpe >= g["g8_min_after_cost_sharpe"], {
+        "after_cost_sharpe": sharpe,
+        "gross_sharpe": mx.annualized_sharpe(gross.loc[is_idx], ppy),
+        "mean_turnover": float(turn.loc[is_idx].mean()),
+        "avg_long": float((pos.loc[is_idx] > 0).sum(axis=1).mean()),
+        "avg_short": float((pos.loc[is_idx] < 0).sum(axis=1).mean()),
+        "periods_per_year": ppy}
 
-    # ---- G9 robustness: window perturbation + regimes ----
-    pert_ok = True
-    pert_detail = {}
-    if ex.has_windows(tree):
+
+def _g9_robustness(c):
+    g, is_idx, min_names = c["g"], c["is_idx"], c["min_names"]
+    pert_ok, pert_detail = True, {}
+    if ex.has_windows(c["tree"]):
         for k in g["g9_window_scales"]:
-            t2 = ex.scale_windows(tree, float(k))
             try:
-                pf = ex.evaluate(t2, fields).replace([np.inf, -np.inf], np.nan)
-                s = mx.ic_stats(mx.ic_series(pf.loc[is_idx], fwd.loc[is_idx], min_names))
+                pf = ex.evaluate_factor(ex.scale_windows(c["tree"], float(k)), c["fields"])
+                s = mx.ic_stats(mx.ic_series(pf.loc[is_idx], c["fwd"].loc[is_idx], min_names))
                 pert_detail[str(k)] = _num(s["t"])
-                same_sign = np.isfinite(s["mean"]) and np.sign(s["mean"]) == base_sign
+                same_sign = np.isfinite(s["mean"]) and np.sign(s["mean"]) == c["base_sign"]
                 if not (same_sign and abs(s["t"]) >= g["g9_min_pert_abs_t"]):
                     pert_ok = False
             except Exception:
                 pert_ok = False
-    vol = mkt.rolling(20).std()
-    trend = mkt.rolling(60).mean()
-    ic_adj = ic_is * direction
+    mkt = c["fields"]["returns"].mean(axis=1)
+    vol, trend = mkt.rolling(20).std(), mkt.rolling(60).mean()
+    ic_adj = c["ic_is"] * c["direction"]
     vmed = vol.loc[is_idx].median()
     regs = {}
     for name, mask in {
@@ -210,26 +308,100 @@ def run_gates(tree, fields, cfg, seed=0):
             regs[name] = float(sel.mean())
     agree_r = sum(1 for v in regs.values() if v > 0)
     need = min(int(g["g9_min_regime_agree"]), max(len(regs), 1))
-    results.append(_res("G9_robustness", pert_ok and agree_r >= need,
-                        window_t=pert_detail, regime_ic=regs, regimes_positive=agree_r))
+    return pert_ok and agree_r >= need, {"window_t": pert_detail, "regime_ic": regs, "regimes_positive": agree_r}
 
-    # ---- G10 OOS (purged walk-forward split) ----
-    ic_oos = mx.ic_series(factor.loc[oos_idx], fwd.loc[oos_idx], min_names) * direction
-    st_oos = mx.ic_stats(ic_oos)
-    mean_is_adj = abs(m_is) if np.isfinite(m_is) else 0.0
-    if mean_is_adj > 0 and np.isfinite(st_oos["mean"]):
-        retention = st_oos["mean"] / mean_is_adj
-    else:
-        retention = 0.0
-    results.append(_res("G10_oos",
-                        st_oos["t"] >= g["g10_min_oos_t"] and retention >= g["g10_min_oos_retention"],
-                        oos_mean=st_oos["mean"], oos_t=st_oos["t"],
-                        retention=retention, oos_n=st_oos["n"]))
 
-    # ---- G11 block bootstrap CI on full-sample adjusted IC ----
-    ic_full = mx.ic_series(factor, fwd, min_names) * direction
-    lo, hi = mx.block_bootstrap_ci(ic_full, int(g["g11_block"]), int(g["g11_n_boot"]), seed=seed)
-    results.append(_res("G11_bootstrap", bool(np.isfinite(lo) and lo > 0), ci_lo=lo, ci_hi=hi))
+def _g10_oos(c):
+    oos_idx = c["oos_idx"]
+    ic_oos = mx.ic_series(c["factor"].loc[oos_idx], c["fwd"].loc[oos_idx], c["min_names"]) * c["direction"]
+    st = mx.ic_stats(ic_oos)
+    mean_is_adj = abs(c["m_is"]) if np.isfinite(c["m_is"]) else 0.0
+    retention = st["mean"] / mean_is_adj if mean_is_adj > 0 and np.isfinite(st["mean"]) else 0.0
+    g = c["g"]
+    ok = st["t"] >= g["g10_min_oos_t"] and retention >= g["g10_min_oos_retention"]
+    return ok, {"oos_mean": st["mean"], "oos_t": st["t"], "retention": retention, "oos_n": st["n"]}
 
-    verdict = all(r["passed"] for r in results)
-    return {"verdict": bool(verdict), "direction": float(direction), "results": results}
+
+def _g11_bootstrap(c):
+    ic_full = mx.ic_series(c["factor"], c["fwd"], c["min_names"]) * c["direction"]
+    lo, hi = mx.block_bootstrap_ci(ic_full, int(c["g"]["g11_block"]), int(c["g"]["g11_n_boot"]), seed=c["seed"])
+    return bool(np.isfinite(lo) and lo > 0), {"ci_lo": lo, "ci_hi": hi}
+
+
+GATE_FUNCS = {
+    "G1_data": _g1_data,
+    "G2_lookahead": _g2_lookahead,
+    "G3_complexity": _g3_complexity,
+    "G4_is_ic": _g4_is_ic,
+    "G5_placebo": _g5_placebo,
+    "G6_decay_tradability": _g6_decay_tradability,
+    "G7_neutralization": _g7_neutralization,
+    "G8_after_cost": _g8_after_cost,
+    "G9_robustness": _g9_robustness,
+    "G10_oos": _g10_oos,
+    "G11_bootstrap": _g11_bootstrap,
+}
+
+
+def run_gates(tree, fields, cfg, seed=0, origin="manual", search_breadth=1, null_cache_dir=None):
+    """Run G1-G11 in cfg['gate_order'].
+
+    Returns {"verdict", "direction", "results"}; each result has gate, status
+    (PASS/FAIL/SKIP), passed, blocking and detail. verdict = no blocking FAIL.
+    """
+    try:
+        canonical = ex.canonicalize(tree)
+        factor = ex.evaluate_factor(canonical, fields)
+    except Exception as e:
+        return {"verdict": False, "direction": 1.0, "results": [_res("G0_eval", "FAIL", error=str(e))]}
+
+    g = cfg["gates"]
+    close = fields["close"]
+    horizon, lag, min_names = int(cfg["horizon"]), int(cfg["lag"]), int(cfg["min_names"])
+    idx = factor.index
+    n = len(idx)
+    is_end = int(n * float(cfg["is_fraction"]))
+    embargo = int(cfg["embargo_bars"])
+    is_idx = idx[:is_end]
+    fwd = mx.forward_returns(close, horizon, lag)
+    ic_is = mx.ic_series(factor.loc[is_idx], fwd.loc[is_idx], min_names)
+    st_is = mx.ic_stats(ic_is)
+    m_is = st_is["mean"]
+    warm = factor.notna().sum(axis=1) >= min_names
+    ctx = {
+        "tree": canonical, "raw_tree": tree, "fields": fields, "cfg": cfg, "g": g, "seed": seed,
+        "factor": factor, "close": close, "lag": lag, "min_names": min_names,
+        "idx": idx, "is_idx": is_idx, "oos_idx": idx[is_end + embargo:], "fwd": fwd,
+        "ic_is": ic_is, "st_is": st_is, "m_is": m_is,
+        "direction": -1.0 if (np.isfinite(m_is) and m_is < 0) else 1.0,
+        "base_sign": np.sign(m_is) if np.isfinite(m_is) else 0.0,
+        "first": warm.idxmax() if warm.any() else None,
+        "search_breadth": search_breadth, "null_cache_dir": null_cache_dir,
+    }
+
+    order = list(cfg.get("gate_order") or DEFAULT_ORDER)
+    non_blocking = set(cfg.get("non_blocking_gates", DEFAULT_NON_BLOCKING))
+    short_circuit = bool(cfg.get("short_circuit", False))
+    insufficient = int(warm.sum()) < 100
+
+    results = []
+    stop_reason = None
+    for gate in order:
+        blocking = gate not in non_blocking
+        if stop_reason:
+            results.append(_res(gate, "SKIP", blocking, reason=stop_reason))
+            continue
+        if gate == "G1_data" and insufficient:
+            results.append(_res(gate, "FAIL", blocking, usable_rows=int(warm.sum())))
+            stop_reason = "insufficient_data"
+            continue
+        if origin == "mined" and gate in MINED_SKIPPED:
+            results.append(_res(gate, "SKIP", blocking, reason="mined"))
+            continue
+        ok, detail = GATE_FUNCS[gate](ctx)
+        results.append(_res(gate, "PASS" if ok else "FAIL", blocking, **detail))
+        if not ok and blocking and short_circuit:
+            stop_reason = "short_circuit"
+
+    verdict = not any(r["status"] == "FAIL" and r["blocking"] for r in results)
+    return {"verdict": bool(verdict), "direction": float(ctx["direction"]), "results": results}

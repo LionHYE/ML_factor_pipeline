@@ -38,12 +38,16 @@ def main():
     m_total = len(records)
     passes = [r for r in records if r.get("verdict")]
 
-    # first-failing-gate distribution (gate order preserved from the record)
+    # first-failing-gate distribution (ignore non-blocking gates and skipped gates)
     first_fail = Counter()
     fail_any = Counter()
     for r in records:
         gates = r.get("gates", {})
-        failed = [g for g, ok in gates.items() if not ok]
+        non_blocking = set(r.get("non_blocking", []))
+        skipped = set(r.get("skipped", []))
+
+        # Find gates that failed (excluding non-blocking and skipped)
+        failed = [g for g, ok in gates.items() if not ok and g not in non_blocking and g not in skipped]
         for g in failed:
             fail_any[g] += 1
         if failed:

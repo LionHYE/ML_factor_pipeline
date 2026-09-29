@@ -1,7 +1,7 @@
 """Minimal GP factor miner (no external GP dependency).
 
 Anti-overfit design:
-- fitness = |IS ICIR| - parsimony * nodes   (never raw returns, never full-sample)
+- fitness = |IS ICIR| - parsimony * nodes - turnover_penalty   (never raw returns, never full-sample)
 - hard caps: depth <= max_depth, nodes <= max_nodes (invalid offspring rejected)
 - small operator set, hoist mutation against bloat, early stop on stagnation
 
@@ -21,8 +21,10 @@ import numpy as np
 import yaml
 
 import expression as ex
+import gates
 import metrics as mx
 import ops
+import run_pipeline as rp
 
 
 class Miner:
@@ -36,34 +38,76 @@ class Miner:
         self.evaluated = 0
         self.cache = {}
 
+        # Get caps from gates config
+        g = cfg["gates"]
+        self.max_nodes = int(g.get("g3_max_nodes", self.m.get("max_nodes", 12)))
+        self.max_depth = int(g.get("g3_max_depth", self.m.get("max_depth", 4)))
+
+        # Get terminals available in fields
+        self.terminals = [t for t in ops.TERMINALS if t in fields]
+
     def _valid(self, t):
         try:
             ex.validate(t)
         except Exception:
             return False
-        return ex.complexity(t) <= self.m["max_nodes"] and ex.depth(t) <= self.m["max_depth"]
+        return ex.complexity(t) <= self.max_nodes and ex.depth(t) <= self.max_depth
 
     def _random(self):
         while True:
-            t = ex.random_expr(self.rng, self.m["max_depth"])
+            t = ex.random_expr(self.rng, self.max_depth, terminals=self.terminals)
             if self._valid(t):
                 return t
 
     def fitness(self, t):
-        key = t.to_str()
+        """Compute fitness with parsimony and turnover penalty."""
+        # Use signal_key as cache key
+        try:
+            key = ex.signal_key(t)
+        except ex.ConstantExpression:
+            return -1e9
+        except Exception:
+            return -1e9
+
         if key in self.cache:
             return self.cache[key]
+
         self.evaluated += 1
+
         try:
-            f = ex.evaluate(t, self.fields).loc[self.is_idx]
-            f = f.replace([np.inf, -np.inf], np.nan)
-            st = mx.ic_stats(mx.ic_series(f, self.fwd, self.cfg["min_names"]))
+            # Canonicalize and evaluate
+            t_canonical = ex.canonicalize(t)
+            core_t = ex.core(t_canonical)
+
+            f = ex.evaluate_factor(core_t, self.fields).loc[self.is_idx]
+
+            # Check for constant-like behavior
+            row_stds = f.std(axis=1)
+            if (row_stds <= 1e-12).sum() > len(row_stds) * 0.5:
+                self.cache[key] = -1e9
+                return -1e9
+
+            # Compute IC
+            ic = mx.ic_series(f, self.fwd, self.cfg["min_names"])
+            st = mx.ic_stats(ic)
+
             if np.isfinite(st["icir"]):
-                fit = abs(st["icir"]) - self.m["parsimony"] * ex.complexity(t)
+                # Base fitness: |ICIR| - parsimony * complexity
+                fit = abs(st["icir"]) - self.m["parsimony"] * ex.complexity(t_canonical)
+
+                # Turnover penalty
+                ac = mx.rank_autocorr(f, self.cfg.get("min_names", 10))
+                if not np.isfinite(ac):
+                    ac = 0.0
+                turnover_penalty = self.cfg["gates"].get("g8_search_turnover_penalty", 0.0)
+                fit -= turnover_penalty * (1.0 - ac)
             else:
                 fit = -1e9
+        except ex.ConstantExpression:
+            fit = -1e9
         except Exception:
             fit = -1e9
+
         self.cache[key] = fit
         return fit
 
@@ -106,7 +150,7 @@ class Miner:
         if t.kind == "window":
             t.value = self.rng.choice(ops.WINDOWS)
         elif t.kind == "terminal":
-            t.name = self.rng.choice(ops.TERMINALS)
+            t.name = self.rng.choice(self.terminals)
         elif t.name in ops.BINARY:
             t.name = self.rng.choice(ops.BINARY)
         elif t.name in ops.UNARY:
@@ -115,23 +159,33 @@ class Miner:
             t.name = self.rng.choice(ops.TS)
         return a
 
-    def run(self, top_k=20, verbose=True):
+    def run(self, top_k=20, verbose=True, exclude_keys=frozenset()):
+        """Run GP search.
+
+        Returns: list of {"expr": normal_form_str, "signal_key", "fitness"}
+        """
         m = self.m
         pop = [self._random() for _ in range(m["population"])]
         best_hist = []
+
         for gen in range(m["generations"]):
             fits = [self.fitness(t) for t in pop]
             order = np.argsort(fits)[::-1]
             best_hist.append(fits[order[0]])
+
             if verbose:
                 print(f"[miner] gen {gen}: best={fits[order[0]]:.4f} "
                       f"expr={pop[order[0]].to_str()} evaluated={self.evaluated}",
                       flush=True)
+
+            # Early stop
             if len(best_hist) >= 4 and best_hist[-1] <= best_hist[-4] + 1e-6:
                 if verbose:
                     print("[miner] early stop: no improvement for 3 generations",
                           flush=True)
                 break
+
+            # Elitism + breeding
             new = [pop[i].copy() for i in order[:max(2, m["population"] // 100)]]
             while len(new) < m["population"]:
                 r = self.rng.random()
@@ -145,18 +199,33 @@ class Miner:
                     child = self._point_mut(self._tournament(pop, fits))
                 else:
                     child = self._random()
+
                 if self._valid(child):
                     new.append(child)
+
             pop = new
+
+        # Collect results
         fits = [self.fitness(t) for t in pop]
         seen = {}
         for t, f in sorted(zip(pop, fits), key=lambda x: -x[1]):
-            s = t.to_str()
-            if s not in seen:
-                seen[s] = f
+            try:
+                key = ex.signal_key(t)
+            except Exception:
+                key = t.to_str()
+
+            # Skip constants and already-verified
+            if key not in seen and key not in exclude_keys:
+                try:
+                    norm = ex.normal_form(ex.canonicalize(t)).to_str()
+                except Exception:
+                    norm = t.to_str()
+                seen[key] = {"expr": norm, "signal_key": key, "fitness": float(f)}
+
             if len(seen) >= top_k:
                 break
-        return [{"expr": s, "fitness": float(f)} for s, f in seen.items()], self.evaluated
+
+        return list(seen.values())
 
 
 def _read_symbols(path):
@@ -170,41 +239,67 @@ def _run_real(args):
 
     with open(args.config, encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+    cfg["timeframe"] = args.timeframe
+
     symbols = _read_symbols(args.symbols_file)
     if not symbols:
         raise SystemExit(f"no symbols found in {args.symbols_file}")
 
-    fields = dataio.build_panel(
-        symbols, args.timeframe, args.data_dir, refresh=not args.no_refresh
+    # Load data
+    universe_cfg = cfg.get("universe")
+    extra_fields = cfg.get("extra_fields", [])
+    full_fields = dataio.build_panel(
+        symbols, args.timeframe, args.data_dir, refresh=not args.no_refresh,
+        extra_fields=extra_fields, universe_cfg=universe_cfg
     )
-    n = len(fields["close"])
+
+    # Trim to search fields
+    search_fields, _ = dataio.trim_holdout(full_fields, cfg.get("holdout_fraction", 0))
+
+    n = len(search_fields["close"])
     is_n = int(n * cfg["is_fraction"])
     if is_n < 2:
         raise SystemExit(f"not enough bars for IS split: {n}")
-    is_idx = fields["close"].index[:is_n]
-    print(f"[miner] dataset=bybit:{args.timeframe}:{len(fields['close'].columns)}syms "
+    is_idx = search_fields["close"].index[:is_n]
+
+    # Print config hash
+    h = rp.config_hash(cfg)
+    fp = dataio.dataset_fingerprint(search_fields)
+    print(f"[miner] config hash={h} fingerprint={fp} "
+          f"terminals={sorted([t for t in ops.TERMINALS if t in search_fields])}",
+          flush=True)
+    print(f"[miner] dataset=bybit:{args.timeframe}:{len(search_fields['close'].columns)}syms "
           f"bars={n} IS={is_n} ({cfg['is_fraction']:.1%})", flush=True)
 
-    top, evaluated = Miner(cfg, fields, is_idx, seed=args.seed).run(
-        top_k=args.top_k
+    # Mine
+    miner_obj = Miner(cfg, search_fields, is_idx, seed=args.seed)
+    top = miner_obj.run(top_k=args.top_k * 3, exclude_keys=frozenset())
+
+    # Keep only unique by signal_key, drop already-verified
+    already_verified = rp.already_verified(
+        {r["signal_key"] for r in top},
+        cfg, search_fields, runs_dir=args.runs_dir
     )
-    print(f"\n[miner] evaluated {evaluated} candidates; top-{len(top)} IS candidates:",
+    top = [r for r in top if r["signal_key"] not in already_verified][:args.top_k]
+
+    print(f"\n[miner] evaluated {miner_obj.evaluated} candidates; top-{len(top)} IS candidates:",
           flush=True)
     for i, row in enumerate(top, 1):
         print(f"  {i:>2}. {row['fitness']:.4f}  {row['expr']}", flush=True)
 
-    os.makedirs("runs", exist_ok=True)
+    os.makedirs(args.runs_dir, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    out = os.path.join("runs", f"miner_{stamp}.json")
+    out = os.path.join(args.runs_dir, f"miner_{stamp}.json")
     with open(out, "w", encoding="utf-8") as f:
         json.dump({
             "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "dataset": f"bybit:{args.timeframe}:{len(fields['close'].columns)}syms",
+            "config_hash": h,
+            "dataset": f"bybit:{args.timeframe}:{len(search_fields['close'].columns)}syms",
             "bars": n,
             "is_bars": is_n,
             "is_fraction": cfg["is_fraction"],
-            "symbols": list(fields["close"].columns),
-            "evaluated": evaluated,
+            "symbols": list(search_fields["close"].columns),
+            "evaluated": miner_obj.evaluated,
             "top": top,
         }, f, indent=1)
     print(f"[miner] top candidates saved: {out}", flush=True)
@@ -212,40 +307,34 @@ def _run_real(args):
     if args.no_verify:
         return
 
-    print("\n[miner] verifying top candidates through run_pipeline.py "
-          "(cache fixed with --no-refresh)", flush=True)
+    # Verify candidates in-process
+    print("\n[miner] verifying top candidates through gates", flush=True)
     for i, row in enumerate(top, 1):
-        print(f"\n===== candidate {i}/{len(top)}: {row['expr']} =====", flush=True)
-        cmd = [
-            sys.executable, "-u", "run_pipeline.py",
-            "--config", args.config,
-            "--expr", row["expr"],
-            "--symbols-file", args.symbols_file,
-            "--timeframe", args.timeframe,
-            "--data-dir", args.data_dir,
-            "--no-refresh",
-            "--seed", str(args.seed),
-        ]
-        result = subprocess.run(cmd)
-        if result.returncode:
-            raise SystemExit(
-                f"[miner] verification process failed with exit code "
-                f"{result.returncode}"
-            )
+        expr_str = row["expr"]
+        print(f"\n===== candidate {i}/{len(top)}: {expr_str} =====", flush=True)
+        try:
+            tree = ex.parse(expr_str)
+            rp.verify(tree, search_fields, cfg, seed=args.seed, origin="mined",
+                     search_breadth=miner_obj.evaluated,
+                     dataset=f"bybit:{args.timeframe}:{len(search_fields['close'].columns)}syms",
+                     runs_dir=args.runs_dir)
+        except Exception as e:
+            print(f"[miner] verification failed: {e}", flush=True)
+            raise SystemExit(f"[miner] verification failed for {expr_str}")
 
 
 def _run_synthetic_demo():
     # small demo on synthetic data
     from synthetic import make_synthetic
 
-    cfg = yaml.safe_load(open("config.yaml"))
+    cfg = yaml.safe_load(open("config.yaml", encoding="utf-8"))
     cfg["miner"]["population"] = 200
     cfg["miner"]["generations"] = 5
     fields = make_synthetic(effect=0.12, seed=1)
     n = len(fields["close"])
     is_idx = fields["close"].index[:int(n * cfg["is_fraction"])]
-    top, m_evals = Miner(cfg, fields, is_idx, seed=0).run(top_k=10)
-    print(f"\nevaluated {m_evals} candidates; top:")
+    top = Miner(cfg, fields, is_idx, seed=0).run(top_k=10)
+    print(f"\nevaluated candidates; top:")
     for t in top:
         print(f"  {t['fitness']:.4f}  {t['expr']}")
 
@@ -262,7 +351,8 @@ if __name__ == "__main__":
     ap.add_argument("--top-k", type=int, default=20)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-verify", action="store_true",
-                    help="skip run_pipeline.py verification of top candidates")
+                    help="skip verification of top candidates")
+    ap.add_argument("--runs-dir", default="runs")
     args = ap.parse_args()
 
     if args.symbols_file:
