@@ -20,6 +20,7 @@ import time
 import numpy as np
 import yaml
 
+import candidate_stream
 import expression as ex
 import gates
 import metrics as mx
@@ -37,6 +38,8 @@ class Miner:
         self.rng = random.Random(seed)
         self.evaluated = 0
         self.cache = {}
+        self.gen = 0
+        self.stream = candidate_stream.CandidateStream(seed=seed)
 
         # Get caps from gates config
         g = cfg["gates"]
@@ -74,17 +77,20 @@ class Miner:
 
         self.evaluated += 1
 
+        shown = None
         try:
             # Canonicalize and evaluate
             t_canonical = ex.canonicalize(t)
             core_t = ex.core(t_canonical)
 
             f = ex.evaluate_factor(core_t, self.fields).loc[self.is_idx]
+            shown = t_canonical.to_str()
 
             # Check for constant-like behavior
             row_stds = f.std(axis=1)
             if (row_stds <= 1e-12).sum() > len(row_stds) * 0.5:
                 self.cache[key] = -1e9
+                self.stream.try_candidate(self.gen, self.evaluated, -1e9, shown)
                 return -1e9
 
             # Compute IC
@@ -109,6 +115,7 @@ class Miner:
             fit = -1e9
 
         self.cache[key] = fit
+        self.stream.try_candidate(self.gen, self.evaluated, fit, shown or t.to_str())
         return fit
 
     def _tournament(self, pop, fits):
@@ -169,9 +176,11 @@ class Miner:
         best_hist = []
 
         for gen in range(m["generations"]):
+            self.gen = gen
             fits = [self.fitness(t) for t in pop]
             order = np.argsort(fits)[::-1]
             best_hist.append(fits[order[0]])
+            self.stream.generation(gen, self.evaluated, fits[order[0]], pop[order[0]].to_str())
 
             if verbose:
                 print(f"[miner] gen {gen}: best={fits[order[0]]:.4f} "
