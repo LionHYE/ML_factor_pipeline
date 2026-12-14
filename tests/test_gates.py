@@ -24,7 +24,7 @@ _CANDIDATE_RE = re.compile(r"candidate\s+(\d+)/(\d+):\s+(.+)", re.IGNORECASE)
 _EXPRESSION_RE = re.compile(r"^\s*expr\s*:\s*(.+?)\s*$", re.IGNORECASE)
 _DATASET_RE = re.compile(r"^\s*dataset\s*:\s*(.*?)\s+elapsed:\s*[^\s]+\s+direction:\s*([+-]?[\d.]+)", re.IGNORECASE)
 _GATE_RESULT_RE = re.compile(r"^\s*\[(PASS|FAIL|SKIP)\]\s+(G\d+)(?:_[^\s]+)?", re.IGNORECASE)
-_VERDICT_RE = re.compile(r"VERDICT\s*:\s*(PASS|REJECT)", re.IGNORECASE)
+_VERDICT_RE = re.compile(r"VERDICT\s*:\s*(PASS|COMPONENT|REJECT)", re.IGNORECASE)
 _REGISTRY_RE = re.compile(r"registry:\s*M\s*=\s*(\d+)", re.IGNORECASE)
 _CONFIG_HASH_RE = re.compile(r"hash=([0-9a-f]{12})", re.IGNORECASE)
 _EVAL_RE = re.compile(r"evaluated\s+(\d+)\s+candidates", re.IGNORECASE)
@@ -323,7 +323,7 @@ def test_verify_output_cache_and_registry_dedupe(good, tmp_path, capsys):
     assert out1["hash"] == rp.config_hash(c)
     assert set(out1["skipped"]) == {"G2", "G3"}
     assert set(out1["info"]) == {"G4", "G11"}
-    assert out1["M"] == 1 and out1["verdict"] in ("PASS", "REJECT")
+    assert out1["M"] == 1 and out1["verdict"] in ("PASS", "COMPONENT", "REJECT")
     assert rec1["config_hash"] == out1["hash"] and rec1["search_breadth"] == 500
 
     # equivalent expression -> cache hit, registry not appended
