@@ -3,3 +3,4 @@ data_cache/
 runs/
 *.log
 *.pid
+universes/
