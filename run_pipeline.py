@@ -28,7 +28,11 @@ def config_hash(cfg):
 
     Miner search parameters and the free-text note are deliberately excluded.
     """
-    return registry.config_fingerprint(cfg)
+    base = registry.config_fingerprint(cfg)
+    universe_hash = cfg.get("universe_membership_hash")
+    if universe_hash:
+        return hashlib.sha256(f"{base}|universe:{universe_hash}".encode()).hexdigest()[:12]
+    return base
 
 
 def verify(tree, fields, cfg, seed=0, origin="manual", search_breadth=1,
@@ -288,6 +292,7 @@ def main():
     ap.add_argument("--synthetic-effect", type=float, default=0.0)
     ap.add_argument("--symbols", default="", help="comma separated Bybit symbols")
     ap.add_argument("--symbols-file", default="", help="one symbol per line")
+    ap.add_argument("--universe-file", default="")
     ap.add_argument("--timeframe", default="1d", choices=["1d", "4h", "1h", "15m"])
     ap.add_argument("--data-dir", default="data_cache")
     ap.add_argument("--no-refresh", action="store_true", help="local cache only, never hit network")
@@ -301,6 +306,7 @@ def main():
     with open(args.config, encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     cfg["timeframe"] = args.timeframe
+    dataio.configure_universe(cfg, args.universe_file)
 
     # Validate gate order up front; a bad config must fail before any work.
     gates.resolve_gate_order(cfg)
@@ -310,13 +316,11 @@ def main():
         full_fields = make_synthetic(effect=args.synthetic_effect, seed=args.seed)
         dataset = f"synthetic(effect={args.synthetic_effect})"
     else:
-        if args.symbols_file:
-            symbols = [s.strip() for s in open(args.symbols_file, encoding="utf-8")
-                       if s.strip() and not s.startswith("#")]
-        elif args.symbols:
-            symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
-        else:
-            raise SystemExit("provide --symbols / --symbols-file, or use --synthetic")
+        symbols = dataio.resolve_symbols(
+            args.symbols_file, args.universe_file,
+            [s.strip() for s in args.symbols.split(",") if s.strip()])
+        if not symbols:
+            raise SystemExit("provide --symbols / --symbols-file / --universe-file, or use --synthetic")
 
         universe_cfg = cfg.get("universe")
         extra_fields = cfg.get("extra_fields", [])
@@ -324,7 +328,7 @@ def main():
             symbols, args.timeframe, args.data_dir,
             refresh=not args.no_refresh,
             extra_fields=extra_fields,
-            universe_cfg=universe_cfg
+            universe_cfg=universe_cfg, universe_file=args.universe_file
         )
         dataset = f"bybit:{args.timeframe}:{len(full_fields['close'].columns)}syms"
 

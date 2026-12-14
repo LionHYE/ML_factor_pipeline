@@ -33,7 +33,8 @@ import time
 
 def main():
     ap = argparse.ArgumentParser(description="Loop miner.py over seeds within a time budget")
-    ap.add_argument("--symbols-file", required=True)
+    ap.add_argument("--symbols-file", default="")
+    ap.add_argument("--universe-file", default="")
     ap.add_argument("--timeframe", default="1d", choices=["1d", "4h", "1h", "15m"])
     ap.add_argument("--data-dir", default="data_cache")
     ap.add_argument("--config", default="config.yaml")
@@ -47,6 +48,8 @@ def main():
                     help="parallel miner runs after the warm-up run (default 1; keep <= 4)")
     args = ap.parse_args()
 
+    if not (args.symbols_file or args.universe_file):
+        ap.error("provide --symbols-file or --universe-file")
     if args.n_jobs < 1:
         raise SystemExit("--n-jobs must be >= 1")
 
@@ -83,13 +86,16 @@ def main():
 
     def run_once(seed, refresh):
         cmd = [sys.executable, "-u", "miner.py",
-               "--symbols-file", args.symbols_file,
                "--timeframe", args.timeframe,
                "--data-dir", args.data_dir,
                "--config", args.config,
                "--top-k", str(args.top_k),
                "--seed", str(seed),
                "--runs-dir", "runs"]
+        if args.symbols_file:
+            cmd.extend(["--symbols-file", args.symbols_file])
+        if args.universe_file:
+            cmd.extend(["--universe-file", args.universe_file])
         if not refresh:
             cmd.append("--no-refresh")
 
@@ -99,6 +105,8 @@ def main():
         with open(args.config, encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
         cfg["timeframe"] = args.timeframe  # miner.py hashes the same config after setting this
+        import data as dataio
+        dataio.configure_universe(cfg, args.universe_file)
         h = rp.config_hash(cfg)
 
         print(f"[batch] config hash={h}", flush=True)

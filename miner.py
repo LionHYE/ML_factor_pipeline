@@ -250,7 +250,8 @@ def _run_real(args):
         cfg = yaml.safe_load(f)
     cfg["timeframe"] = args.timeframe
 
-    symbols = _read_symbols(args.symbols_file)
+    dataio.configure_universe(cfg, args.universe_file)
+    symbols = dataio.resolve_symbols(args.symbols_file, args.universe_file)
     if not symbols:
         raise SystemExit(f"no symbols found in {args.symbols_file}")
 
@@ -259,7 +260,7 @@ def _run_real(args):
     extra_fields = cfg.get("extra_fields", [])
     full_fields = dataio.build_panel(
         symbols, args.timeframe, args.data_dir, refresh=not args.no_refresh,
-        extra_fields=extra_fields, universe_cfg=universe_cfg
+        extra_fields=extra_fields, universe_cfg=universe_cfg, universe_file=args.universe_file
     )
 
     # Trim to search fields
@@ -352,6 +353,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Mine GP factors on IS data")
     ap.add_argument("--symbols-file", default="",
                     help="real-data symbol list; omit for synthetic demo")
+    ap.add_argument("--universe-file", default="")
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--timeframe", default="1d", choices=["1d", "4h", "1h", "15m"])
     ap.add_argument("--data-dir", default="data_cache")
@@ -364,7 +366,7 @@ if __name__ == "__main__":
     ap.add_argument("--runs-dir", default="runs")
     args = ap.parse_args()
 
-    if args.symbols_file:
+    if args.symbols_file or args.universe_file:
         _run_real(args)
     else:
         _run_synthetic_demo()

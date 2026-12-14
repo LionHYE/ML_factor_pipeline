@@ -348,8 +348,57 @@ def align_asof(series_df, bar_index, timeframe):
     return pd.Series(result["value"].values, index=bar_index)
 
 
+def read_universe(path):
+    """Read a daily UTC membership snapshot and retain its exact content hash."""
+    from io import BytesIO
+    from pathlib import Path
+
+    content = Path(path).read_bytes()
+    members = pd.read_csv(BytesIO(content), dtype=str)
+    if list(members.columns) != ["date", "symbol"]:
+        raise ValueError("Universe CSV must have header date,symbol")
+    if members.empty or members.isna().any().any():
+        raise ValueError("Universe CSV must contain date,symbol rows")
+    if not members["date"].str.fullmatch(r"\d{4}-\d{2}-\d{2}").all():
+        raise ValueError("Universe dates must be YYYY-MM-DD UTC")
+    members["date"] = pd.to_datetime(members["date"], format="%Y-%m-%d", utc=True)
+    if not members["symbol"].str.fullmatch(r"[A-Z0-9]+USDT").all():
+        raise ValueError("Universe symbols must be Bybit USDT tickers")
+    members.attrs["universe_hash"] = hashlib.sha256(content).hexdigest()
+    return members
+
+
+def resolve_symbols(symbols_file=None, universe_file=None, symbols=()):
+    """Union explicit symbols and all historical members, preserving order."""
+    names = list(symbols)
+    if symbols_file:
+        with open(symbols_file, encoding="utf-8") as handle:
+            names.extend(line.strip() for line in handle
+                         if line.strip() and not line.strip().startswith("#"))
+    if universe_file:
+        names.extend(read_universe(universe_file)["symbol"])
+    return list(dict.fromkeys(names))
+
+
+def configure_universe(cfg, universe_file):
+    if universe_file:
+        cfg["universe_membership_hash"] = read_universe(universe_file).attrs["universe_hash"]
+
+
+def apply_universe(fields, members):
+    eligible = fields["eligible"]
+    daily = members.assign(member=True).pivot_table(
+        index="date", columns="symbol", values="member", aggfunc="any", fill_value=False)
+    dates = pd.to_datetime(eligible.index, utc=True).normalize()
+    membership = daily.reindex(index=dates, columns=eligible.columns, fill_value=False)
+    membership.index = eligible.index
+    fields["eligible"] = eligible & membership
+    fields["eligible"].attrs["universe_hash"] = members.attrs["universe_hash"]
+    return fields
+
+
 def build_panel(symbols, timeframe="1d", data_dir="data_cache", refresh=True,
-                extra_fields=("funding", "open_interest"), universe_cfg=None, **kw):
+                extra_fields=("funding", "open_interest"), universe_cfg=None, universe_file=None, **kw):
     """Build factor panel with optional extra fields.
 
     extra_fields: tuple of field names to load ("funding", "open_interest").
@@ -363,8 +412,11 @@ def build_panel(symbols, timeframe="1d", data_dir="data_cache", refresh=True,
         except Exception as e:
             print(f"[data] skip {s}: {e}")
 
-    if not per:
-        raise RuntimeError("no symbols loaded")
+    skipped = [s for s in symbols if s not in per]
+    if skipped:
+        print(f"[data] skipped symbols: {', '.join(skipped)}")
+    if len(per) < 2:
+        raise RuntimeError("fewer than 2 symbols loaded")
     print(f"[data] loaded {len(per)}/{len(symbols)} symbols")
 
     # Build raw OHLCV
@@ -378,7 +430,7 @@ def build_panel(symbols, timeframe="1d", data_dir="data_cache", refresh=True,
             continue
 
         extra_data = {}
-        for s in symbols:
+        for s in per:
             try:
                 extra_df = load_or_fetch_extra(s, kind, timeframe, data_dir, refresh)
                 if not extra_df.empty:
@@ -392,7 +444,10 @@ def build_panel(symbols, timeframe="1d", data_dir="data_cache", refresh=True,
             raw[kind] = pd.DataFrame(extra_data).sort_index()
 
     # Derive fields
-    return derive_fields(raw, timeframe, universe_cfg)
+    fields = derive_fields(raw, timeframe, universe_cfg)
+    if universe_file:
+        apply_universe(fields, read_universe(universe_file))
+    return fields
 
 
 def dataset_fingerprint(fields):
@@ -411,6 +466,9 @@ def dataset_fingerprint(fields):
         ",".join(str(x) for x in close_sum)
     )
 
+    universe_hash = fields.get("eligible", pd.DataFrame()).attrs.get("universe_hash")
+    if universe_hash:
+        data_str += "|universe:" + universe_hash
     h = hashlib.sha256(data_str.encode()).hexdigest()
     return h[:12]
 
