@@ -13,7 +13,7 @@ _FINGERPRINT_KEYS = [
     "horizon", "lag", "min_names", "is_fraction", "embargo_bars",
     "periods_per_year", "cost_bps_per_side", "gates", "gate_order",
     "short_circuit", "non_blocking_gates", "timeframe", "holdout_fraction",
-    "universe", "extra_fields",
+    "universe", "extra_fields", "standalone_gates",
 ]
 
 

@@ -47,6 +47,10 @@ def summarize(rs):
     return latest, fails, passes
 
 
+def components(latest):
+    return [r for r in latest.values() if r.get("tier") == "COMPONENT"]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--registry", default=os.path.join("runs", "registry.jsonl"))
@@ -79,6 +83,9 @@ def main():
         print(f"PASS (latest attempt per expr): {len(passes)}")
         for r in sorted(passes, key=lambda r: r.get("time", "")):
             print(f"  [{r.get('time', '?')}] dir={r.get('direction', 0):+.0f}  {r.get('expr')}")
+        comps = components(latest)
+        print(f"COMPONENT (valid, not standalone-tradable): {len(comps)}"
+              f"  -> deduplicated pool: runs/component_pool_{h}.json")
         if passes:
             print(f"NOTE: with M = {len(rs)} searches behind them, re-check any")
             print("marginal G5 result with g5_n_placebo >= M before trusting it.")

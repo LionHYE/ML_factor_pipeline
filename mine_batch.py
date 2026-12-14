@@ -146,6 +146,17 @@ def main():
 
     if state["stop"]:
         print("[batch] stopped early because a run failed", flush=True)
+    if state["done"]:
+        # Deduplicate this experiment's PASS + COMPONENT factors into the component pool.
+        cmd = [sys.executable, "-u", "component_pool.py", "--timeframe", args.timeframe,
+               "--data-dir", args.data_dir, "--config", args.config, "--runs-dir", "runs", "--no-refresh"]
+        if args.symbols_file:
+            cmd.extend(["--symbols-file", args.symbols_file])
+        if args.universe_file:
+            cmd.extend(["--universe-file", args.universe_file])
+        pool = subprocess.run(cmd)
+        if pool.returncode != 0:
+            print(f"[batch] component pool failed exit={pool.returncode}", flush=True)
     print(f"[batch] done: {state['done']} completed runs. Next: python harvest.py", flush=True)
 
 

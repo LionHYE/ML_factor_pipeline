@@ -4,6 +4,12 @@ Thresholds live in config.yaml and must be frozen before running any candidate.
 Gates run in cfg["gate_order"]; G4-G11 share one context (factor, IS/OOS split,
 IS IC and direction) that is built once up front. Gates listed in
 cfg["non_blocking_gates"] are reported but never decide the verdict.
+
+Verdict tiers (cfg["standalone_gates"], default G8):
+  PASS      every blocking gate passed: valid and tradable on its own.
+  COMPONENT only standalone gates failed: a real, out-of-sample signal that is
+            not worth trading alone after cost, kept as a composite ingredient.
+  REJECT    any other blocking gate failed.
 """
 import hashlib
 import json
@@ -34,6 +40,7 @@ DEFAULT_ORDER = [
 ]
 DEFAULT_GATE_ORDER = DEFAULT_ORDER
 DEFAULT_NON_BLOCKING = ["G4_is_ic", "G11_bootstrap"]
+DEFAULT_STANDALONE = ["G8_after_cost"]
 MINED_SKIPPED = {"G2_lookahead", "G3_complexity"}
 PLACEBO_SEED = 12345
 
@@ -144,9 +151,38 @@ def g5_threshold(null_ts, percentile, alpha, independence, breadth):
     }
 
 
+def permutation_null(factor, fwd, is_idx, min_names, n_perm, seed=PLACEBO_SEED):
+    """|t| of IS IC after shuffling which symbol each factor column belongs to.
+
+    One permutation of the columns is applied to every date, so the factor keeps
+    its own time-series structure (persistence, regime moves) and the returns
+    keep theirs; only the link between a symbol's factor and that symbol's
+    returns is broken. This is a true null for the candidate itself. Random
+    expressions are not: on crypto they load on real volatility and size
+    effects, which made the old placebo threshold demand t ~ 7.
+    """
+    f = factor.loc[is_idx]
+    r = fwd.loc[is_idx]
+    values = f.to_numpy(dtype=float)
+    k = values.shape[1]
+    rng = np.random.default_rng(seed)
+    null_ts = []
+    identity = np.arange(k)
+    for _ in range(int(n_perm)):
+        perm = rng.permutation(k)
+        if k > 1:
+            while np.array_equal(perm, identity):
+                perm = rng.permutation(k)
+        pf = pd.DataFrame(values[:, perm], index=f.index, columns=f.columns)
+        s = mx.ic_stats(mx.ic_series(pf, r, min_names))
+        if np.isfinite(s["t"]) and s["n"] >= 50:
+            null_ts.append(abs(float(s["t"])))
+    return null_ts
+
+
 def placebo_null(fields, cfg, is_idx, fwd, cache_dir=None):
-    """|t| of IS IC for random placebo factors, drawn with a fixed seed so the
-    null is shared by every candidate on the same data/config (and cached)."""
+    """Legacy G5 null (g5_null: random_expression): |t| of IS IC for random
+    expressions, drawn with a fixed seed and shared by every candidate."""
     g = cfg["gates"]
     min_names = int(cfg["min_names"])
     max_depth = int(g["g3_max_depth"])
@@ -240,13 +276,19 @@ def _g4_is_ic(c):
 
 def _g5_placebo(c):
     g = c["g"]
-    null_ts = placebo_null(c["fields"], c["cfg"], c["is_idx"], c["fwd"], cache_dir=c["null_cache_dir"])
+    kind = str(g.get("g5_null", "random_expression"))
+    if kind == "symbol_permutation":
+        null_ts = permutation_null(c["factor"], c["fwd"], c["is_idx"], c["min_names"], int(g["g5_n_placebo"]))
+    elif kind == "random_expression":
+        null_ts = placebo_null(c["fields"], c["cfg"], c["is_idx"], c["fwd"], cache_dir=c["null_cache_dir"])
+    else:
+        raise ValueError(f"unknown g5_null: {kind}")
     cand = abs(c["st_is"]["t"])
     if len(null_ts) < 50:
         return False, {"null_n": len(null_ts), "note": "not enough valid placebo factors"}
     thr = g5_threshold(null_ts, g["g5_percentile"], g["g5_alpha"], g["g5_independence"], c["search_breadth"])
     return cand > thr["threshold"], {
-        "null_n": len(null_ts), "null_pctile": thr["pctile"], "null_sigma": thr["sigma"],
+        "null": kind, "null_n": len(null_ts), "null_pctile": thr["pctile"], "null_sigma": thr["sigma"],
         "m_eff": thr["m_eff"], "breadth_threshold": thr["breadth_threshold"],
         "threshold": thr["threshold"], "candidate_abs_t": cand}
 
@@ -302,16 +344,42 @@ def _g8_after_cost(c):
     fwd1 = mx.forward_returns(c["close"], 1, c["lag"])
     gross = (pos * fwd1).sum(axis=1)
     turn = (pos - pos.shift(1)).abs().sum(axis=1)
-    net = gross - turn * (float(cfg["cost_bps_per_side"]) / 1e4)
+    cost = float(cfg["cost_bps_per_side"]) / 1e4
+    net = gross - turn * cost
     ppy = resolve_periods_per_year(cfg)
-    sharpe = mx.annualized_sharpe(net.loc[is_idx], ppy)
+    raw_sharpe = mx.annualized_sharpe(net.loc[is_idx], ppy)
+    detail = {}
+    judged = net
+    if g.get("g8_beta_hedge", False):
+        judged, beta = beta_hedged(net, c["factor"], fwd1, c["lag"], int(g.get("g8_beta_window", 60)), cost)
+        detail = {"raw_after_cost_sharpe": raw_sharpe, "mean_beta": float(beta.loc[is_idx].mean())}
+    sharpe = mx.annualized_sharpe(judged.loc[is_idx], ppy)
     return sharpe >= g["g8_min_after_cost_sharpe"], {
         "after_cost_sharpe": sharpe,
+        **detail,
         "gross_sharpe": mx.annualized_sharpe(gross.loc[is_idx], ppy),
         "mean_turnover": float(turn.loc[is_idx].mean()),
         "avg_long": float((pos.loc[is_idx] > 0).sum(axis=1).mean()),
         "avg_short": float((pos.loc[is_idx] < 0).sum(axis=1).mean()),
         "periods_per_year": ppy}
+
+
+def beta_hedged(net, factor, fwd1, lag, window, cost):
+    """Hedge a long-short return series with the equal-weight universe.
+
+    A dollar-neutral long-short on a volatility-type factor is short beta, so
+    in a rising market it loses money even when the factor predicts the cross
+    section (G7 already neutralises beta for the IC; this makes G8 consistent).
+    beta_t is estimated only from returns known at t (window bars, shifted by
+    lag + 1 because the bar-t return is realised lag + 1 bars later), and
+    rebalancing the hedge pays the same per-side cost.
+    """
+    mkt = fwd1.where(factor.notna()).mean(axis=1)
+    cov = net.rolling(window, min_periods=max(20, window // 2)).cov(mkt)
+    var = mkt.rolling(window, min_periods=max(20, window // 2)).var()
+    beta = (cov / var.where(var > 0)).shift(int(lag) + 1).fillna(0.0)
+    hedged = net - beta * mkt.fillna(0.0) - beta.diff().abs().fillna(0.0) * cost
+    return hedged, beta
 
 
 def _g9_robustness(c):
@@ -382,14 +450,16 @@ GATE_FUNCS = {
 def run_gates(tree, fields, cfg, seed=0, origin="manual", search_breadth=1, null_cache_dir=None):
     """Run G1-G11 in cfg['gate_order'].
 
-    Returns {"verdict", "direction", "results"}; each result has gate, status
-    (PASS/FAIL/SKIP), passed, blocking and detail. verdict = no blocking FAIL.
+    Returns {"verdict", "tier", "direction", "results"}; each result has gate,
+    status (PASS/FAIL/SKIP), passed, blocking and detail. verdict = no blocking
+    FAIL (tier PASS); tier COMPONENT = only standalone gates failed.
     """
     try:
         canonical = ex.canonicalize(tree)
         factor = ex.evaluate_factor(canonical, fields)
     except Exception as e:
-        return {"verdict": False, "direction": 1.0, "results": [_res("G0_eval", "FAIL", error=str(e))]}
+        return {"verdict": False, "tier": "REJECT", "direction": 1.0,
+                "results": [_res("G0_eval", "FAIL", error=str(e))]}
 
     g = cfg["gates"]
     close = fields["close"]
@@ -439,5 +509,16 @@ def run_gates(tree, fields, cfg, seed=0, origin="manual", search_breadth=1, null
         if not ok and blocking and short_circuit:
             stop_reason = "short_circuit"
 
-    verdict = not any(r["status"] == "FAIL" and r["blocking"] for r in results)
-    return {"verdict": bool(verdict), "direction": float(ctx["direction"]), "results": results}
+    return {**tier_of(results, cfg), "direction": float(ctx["direction"]), "results": results}
+
+
+def tier_of(results, cfg):
+    standalone = set(cfg.get("standalone_gates", DEFAULT_STANDALONE))
+    failed = {r["gate"] for r in results if r["status"] == "FAIL" and r["blocking"]}
+    if not failed:
+        tier = "PASS"
+    elif failed <= standalone and any(r["gate"] == "G1_data" and r["status"] == "PASS" for r in results):
+        tier = "COMPONENT"
+    else:
+        tier = "REJECT"
+    return {"verdict": tier == "PASS", "tier": tier}

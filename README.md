@@ -1,7 +1,15 @@
 # Factor Pipeline
 
-單因子驗證流水線：GP 因子挖掘器丟出一個因子式 → G1–G12 門檻全部通過 →
-才有資格進入下一階段（與現有因子池的相關性檢查，本專案刻意不包含）。
+單因子驗證流水線：GP 因子挖掘器丟出一個因子式 → G1–G12 門檻 → 判定三級：
+
+- **PASS**：所有阻斷關卡通過，可單獨交易。
+- **COMPONENT**：只在 `standalone_gates`（預設 G8）失敗——訊號真實、樣本外成立，
+  但單獨扣成本不夠格，保留作為合成因子的成分。
+- **REJECT**：其他阻斷關卡失敗。
+
+每次批次挖掘結束後，`component_pool.py` 把同一實驗（config_hash）的 PASS + COMPONENT
+依樣本內平均每日截面 rank 相關去重複（`component_pool.max_corr`，預設 0.7），
+輸出 `runs/component_pool_<hash>.json`。排序與相關只用樣本內資料，樣本外留給合成因子驗證。
 
 依賴：`numpy`、`pandas`、`PyYAML`（`pip install -r requirements.txt`）。無其他依賴，Bybit 抓取用標準庫。
 
@@ -67,10 +75,10 @@ python3 miner.py
 | G2 | 未來函數（截斷重算比對） | **挖掘式 SKIP**；逐 bar 完全相等 |
 | G3 | 複雜度 | **挖掘式 SKIP**；nodes <= 12, depth <= 4（也是 GP 硬上限） |
 | G4 | IS rank IC | \|t\| >= 3（**非阻斷門檻**） |
-| G5 | Placebo 零假設（200 隨機因子，seed=12345） | 族群誤差率 α=0.05，獨立性 0.1；threshold = max(百分位, σ×Φ⁻¹(1−α/(2m_eff)))；m_eff = breadth×independence |
+| G5 | 置換零假設（`g5_null: symbol_permutation`：候選因子本身固定打亂幣種對應 200 次；舊的 `random_expression` 在加密貨幣上會碰到真實的波動/規模效應，不是 null） | 族群誤差率 α=0.05，獨立性 0.1；threshold = max(百分位, σ×Φ⁻¹(1−α/(2m_eff)))；m_eff = breadth×independence |
 | G6 | 因子自相關 + 多視窗衰減 | autocorr 用 rank_autocorr；同號 >= 2/3，autocorr >= 0.7 |
 | G7 | beta/size/momentum 中性化 | 保留 IC >= 50% 且 \|t\| >= 2 |
-| G8 | 成本後 L-S 緩衝回測 | Sharpe >= 0.7；進場/出場分位 0.2/0.4；周轉懲罰 0.05 |
+| G8 | 成本後 L-S 緩衝回測（`g8_beta_hedge`：以等權宇宙、事前 60 bar 滾動 beta 對沖，對沖調倉也付成本） | Sharpe >= 0.7；進場/出場分位 0.2/0.4；周轉懲罰 0.05 |
 | G9 | 視窗 ±30% + 4 regime | 同號且 t 不崩；>= 3/4 regime 同號 |
 | G10 | Purged walk-forward OOS | t >= 2 且保留 >= 50% IS |
 | G11 | Block bootstrap 95% CI | 下界 > 0（**非阻斷門檻**） |

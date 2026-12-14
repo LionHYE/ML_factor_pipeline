@@ -76,9 +76,11 @@ def test_batch_forwards_universe_without_symbols_file(universe_file, monkeypatch
     monkeypatch.setattr(sys, "argv", ["mine_batch.py", "--universe-file", str(universe_file), "--runs", "1", "--n-jobs", "1"])
     monkeypatch.setattr(mine_batch.subprocess, "run", lambda command: calls.append(command) or SimpleNamespace(returncode=0))
     mine_batch.main()
-    assert len(calls) == 1
-    assert calls[0][calls[0].index("--universe-file") + 1] == str(universe_file)
-    assert "--symbols-file" not in calls[0]
+    # one mining run, then the component pool on the same universe
+    assert [c[2] for c in calls] == ["miner.py", "component_pool.py"]
+    for call in calls:
+        assert call[call.index("--universe-file") + 1] == str(universe_file)
+        assert "--symbols-file" not in call
 
 
 @pytest.mark.parametrize("entry", ["miner", "run_pipeline"])

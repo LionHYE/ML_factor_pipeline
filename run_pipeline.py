@@ -107,6 +107,7 @@ def verify(tree, fields, cfg, seed=0, origin="manual", search_breadth=1,
         "origin": origin,
         "search_breadth": search_breadth,
         "verdict": rep["verdict"],
+        "tier": rep.get("tier", "PASS" if rep["verdict"] else "REJECT"),
         "direction": rep["direction"],
         "gates": {},
         "skipped": [],
@@ -173,7 +174,11 @@ def _print_report_block(record, key, rep=None, elapsed=0, direction=None):
             print(f"[{status}] {gate:<24}{info_marker:<8} {detail_str}")
 
     print("-" * 76)
-    verdict_str = "PASS -- eligible (no correlation stage exists yet)" if record["verdict"] else "REJECT"
+    tier = record.get("tier") or ("PASS" if record["verdict"] else "REJECT")
+    verdict_str = {
+        "PASS": "PASS -- valid and tradable on its own",
+        "COMPONENT": "COMPONENT -- valid signal; below the standalone after-cost bar, kept for composites",
+    }.get(tier, "REJECT")
     print(f"VERDICT : {verdict_str}")
 
 

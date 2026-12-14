@@ -35,13 +35,21 @@ gate_order:
 
 short_circuit: false
 non_blocking_gates: [G4_is_ic, G11_bootstrap]
+# 只有這些關卡失敗時判為 COMPONENT（真實訊號、可當合成因子成分，但不單獨交易）
+standalone_gates: [G8_after_cost]
+
+# 成分因子池（挖礦結束後自動執行；不影響 config_hash）
+component_pool:
+  max_corr: 0.7     # 與池內任一成員的平均每日截面 rank 相關 ≥ 此值視為重複
+  max_size: 50
 
 gates:
   g1_min_coverage: 0.90
   g3_max_nodes: 12
   g3_max_depth: 4
   g4_min_abs_t: 3.0        # 海量嘗試下不用 2
-  g5_n_placebo: 200        # 隨機因子零假設分布
+  g5_null: symbol_permutation  # 每天固定打亂幣種對應；隨機運算式本身帶真實訊號，不是 null
+  g5_n_placebo: 200        # 置換次數
   g5_percentile: 99
   g5_alpha: 0.05            # 族群誤差率
   g5_independence: 0.1      # 搜尋廣度效應
@@ -49,7 +57,9 @@ gates:
   g6_min_factor_autocorr: 0.7
   g7_min_retained: 0.5     # 中性化後 IC 至少保留 50%
   g7_min_abs_t: 2.0
-  g8_min_after_cost_sharpe: 0.7    # 調降至 0.7
+  g8_min_after_cost_sharpe: 0.7    # 單獨交易門檻（對沖 beta 後）
+  g8_beta_hedge: true              # 用等權宇宙對沖多空組合的 beta，與 G7 一致
+  g8_beta_window: 60               # 事前滾動 beta 視窗
   g8_entry_quantile: 0.2           # 進場分位數
   g8_exit_quantile: 0.4            # 出場分位數
   g8_search_turnover_penalty: 0.05 # 搜尋時周轉懲罰
